@@ -1,0 +1,661 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Saras AI Robot</title>
+
+<style>
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: Arial, sans-serif;
+  background: #050914;
+  color: #8af7ff;
+}
+
+#face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9vh;
+  background: radial-gradient(ellipse at center, #10263d, #050914 75%);
+}
+
+.eyes {
+  display: flex;
+  gap: 12vw;
+}
+
+.eye {
+  width: 19vw;
+  height: 24vw;
+  min-width: 75px;
+  min-height: 95px;
+  max-width: 150px;
+  max-height: 190px;
+  border-radius: 48%;
+  background: linear-gradient(135deg, #b6ffff, #00bfff 60%, #2768ff);
+  box-shadow: 0 0 25px #00cfff, 0 0 65px #007dff88;
+  animation: blink 5s infinite;
+}
+
+#mouth {
+  width: 100px;
+  height: 25px;
+  border-bottom: 7px solid #ff73cf;
+  border-radius: 50%;
+  filter: drop-shadow(0 0 12px #ff44c8);
+}
+
+#mouth.talking {
+  width: 65px;
+  height: 42px;
+  border: 4px solid #ff73cf;
+  border-radius: 45%;
+  animation: talk .22s infinite alternate;
+}
+
+@keyframes blink {
+  0%, 45%, 49%, 100% { transform: scaleY(1); }
+  47% { transform: scaleY(.08); }
+}
+
+@keyframes talk {
+  from { transform: scaleY(.65); }
+  to { transform: scaleY(1.2); }
+}
+
+#board {
+  display: none;
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  padding: 6vh 7vw 10vh;
+  background: #aee9ff;
+  color: #08335b;
+  font-size: clamp(20px, 3.5vw, 38px);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+#board h1 { font-size: 1.3em; }
+
+#status {
+  position: absolute;
+  bottom: 14px;
+  left: 0;
+  width: 100%;
+  padding: 0 12px;
+  text-align: center;
+  font-size: 12px;
+}
+
+#camera { display: none; }
+</style>
+</head>
+
+<body>
+
+<div id="face">
+  <div class="eyes">
+    <div class="eye"></div>
+    <div class="eye"></div>
+  </div>
+  <div id="mouth"></div>
+  <div id="status">Preparing Saras...</div>
+</div>
+
+<div id="board">
+  <h1>Saras Teaching Board</h1>
+  <div id="lesson">Hello! What would you like to learn?</div>
+</div>
+
+<video id="camera" autoplay playsinline></video>
+
+<script>
+"use strict";
+
+/* ============ CONFIGURATION ============ */
+
+const BACKEND_URL =
+"https://script.google.com/macros/s/AKfycbx674zH6rvAwom_kJTmAF2OFNwLcIsmERhQsZJBxv4mZo8mOyhvKxk-0HLl1-GsaDVycg/exec";
+
+const ESP32_URL = "http://192.168.4.1";
+
+const SpeechRecognition =
+  window.SpeechRecognition ||
+  window.webkitSpeechRecognition;
+
+const face = document.getElementById("face");
+const board = document.getElementById("board");
+const lesson = document.getElementById("lesson");
+const mouth = document.getElementById("mouth");
+const statusEl = document.getElementById("status");
+const camera = document.getElementById("camera");
+
+let recognition = null;
+let listening = false;
+let speaking = false;
+let busy = false;
+let awaitingQuestion = false;
+let teachingMode = false;
+let cameraStream = null;
+let restartTimer = null;
+let listenMode = "wake";
+let sessionStarted = false;
+let recognitionGeneration = 0;
+
+/* ============ HELPERS ============ */
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function normalize(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[.,!?;:]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function showFace() {
+  teachingMode = false;
+  board.style.display = "none";
+  face.style.display = "flex";
+}
+
+function showBoard(text) {
+  teachingMode = true;
+  face.style.display = "none";
+  board.style.display = "block";
+  lesson.textContent = text;
+}
+
+/* ============ LISTENING CONTROL ============ */
+
+function stopListening() {
+  clearTimeout(restartTimer);
+  recognitionGeneration++;
+
+  if (recognition) {
+    try {
+      recognition.onend = null;
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.stop();
+    } catch (e) {
+      console.warn(e);
+    }
+  }
+
+  recognition = null;
+  listening = false;
+}
+
+function scheduleListening(mode, delay = 500) {
+  listenMode = mode;
+  clearTimeout(restartTimer);
+
+  restartTimer = setTimeout(() => {
+    if (!speaking && !busy && !document.hidden) {
+      startListening(mode);
+    }
+  }, delay);
+}
+
+/* ============ SPEECH OUTPUT ============ */
+
+function speak(text) {
+  return new Promise(resolve => {
+    stopListening();
+
+    if (!("speechSynthesis" in window)) {
+      setStatus("Speech output is unavailable.");
+      scheduleListening(awaitingQuestion ? "question" : "wake");
+      resolve();
+      return;
+    }
+
+    speaking = true;
+    speechSynthesis.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(
+      String(text || "I am ready.")
+    );
+
+    utterance.lang = "en-IN";
+    utterance.rate = 0.95;
+    utterance.pitch = 1.08;
+
+    let completed = false;
+
+    function finish() {
+      if (completed) return;
+      completed = true;
+
+      mouth.classList.remove("talking");
+      speaking = false;
+
+      const nextMode = awaitingQuestion ? "question" : "wake";
+      setStatus(
+        awaitingQuestion
+          ? "Listening for your question..."
+          : "Listening for Hey Saras..."
+      );
+
+      scheduleListening(nextMode, 700);
+      resolve();
+    }
+
+    utterance.onstart = () => {
+      mouth.classList.add("talking");
+      setStatus("Saras is speaking...");
+    };
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+
+    speechSynthesis.speak(utterance);
+  });
+}
+
+/* ============ AI BACKEND ============ */
+
+async function askBackend(question, mode = "question", imageData = null) {
+  const payload = { question, mode };
+
+  if (imageData) payload.imageData = imageData;
+
+  const response = await fetch(BACKEND_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "text/plain;charset=utf-8"
+    },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok) {
+    throw new Error("Backend HTTP " + response.status);
+  }
+
+  const data = await response.json();
+
+  if (data.ok === false) {
+    throw new Error(data.error || "Backend returned an error");
+  }
+
+  const answer = data.reply || data.scene || data.answer;
+
+  if (!answer) {
+    throw new Error("Backend returned no answer");
+  }
+
+  return answer;
+}
+
+/* ============ ESP32 ============ */
+
+async function sendRobotCommand(command) {
+  const allowed = ["wave", "hands_up", "dance", "stop", "status"];
+
+  if (!allowed.includes(command)) {
+    throw new Error("Unknown movement command");
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+
+  try {
+    const response = await fetch(
+      ESP32_URL + "/command?cmd=" + encodeURIComponent(command),
+      {
+        method: "GET",
+        signal: controller.signal
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error("ESP32 HTTP " + response.status);
+    }
+
+    return await response.text();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function runMovement(command, spokenText) {
+  setStatus("Contacting robot controller...");
+
+  try {
+    const result = await sendRobotCommand(command);
+    console.log("ESP32:", result);
+    await speak(spokenText);
+  } catch (error) {
+    console.error("ESP32 error:", error);
+    await speak(
+      "I cannot connect to my body controller. " +
+      "Please check my robot Wi-Fi."
+    );
+  }
+}
+
+/* ============ CAMERA ============ */
+
+async function startCamera() {
+  if (cameraStream) return;
+
+  if (!navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia) {
+    throw new Error("Camera requires a supported secure page.");
+  }
+
+  cameraStream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "environment" },
+    audio: false
+  });
+
+  camera.srcObject = cameraStream;
+  await camera.play();
+}
+
+async function captureFrame() {
+  await startCamera();
+
+  if (!camera.videoWidth || !camera.videoHeight) {
+    throw new Error("Camera image is not ready.");
+  }
+
+  const canvas = document.createElement("canvas");
+  const scale = Math.min(
+    1,
+    640 / camera.videoWidth,
+    640 / camera.videoHeight
+  );
+
+  canvas.width = Math.round(camera.videoWidth * scale);
+  canvas.height = Math.round(camera.videoHeight * scale);
+
+  canvas.getContext("2d").drawImage(
+    camera, 0, 0, canvas.width, canvas.height
+  );
+
+  return canvas.toDataURL("image/jpeg", 0.7).split(",")[1];
+}
+
+/* ============ QUESTION PROCESSING ============ */
+
+async function handleQuestion(originalQuestion) {
+  const q = normalize(originalQuestion);
+  if (!q || busy) return;
+
+  busy = true;
+  stopListening();
+
+  try {
+    console.log("Question:", originalQuestion);
+
+    if (
+      q.includes("exit teaching mode") ||
+      q.includes("normal face") ||
+      q.includes("back to face")
+    ) {
+      showFace();
+      await speak("I am back in normal mode.");
+      return;
+    }
+
+    if (
+      q === "stop" ||
+      q.includes("stop moving") ||
+      q.includes("stop movement")
+    ) {
+      await runMovement("stop", "I sent the stop command.");
+      return;
+    }
+
+    if (q.includes("wave")) {
+      await runMovement("wave", "I sent the wave command.");
+      return;
+    }
+
+    if (
+      q.includes("hands up") ||
+      q.includes("raise your hands")
+    ) {
+      await runMovement("hands_up", "I sent the hands up command.");
+      return;
+    }
+
+    if (q.includes("dance")) {
+      await runMovement("dance", "I sent the dance command.");
+      return;
+    }
+
+    const wantsTeaching =
+      q.includes("teaching mode") ||
+      q.includes("teach me") ||
+      q.includes("explain this lesson") ||
+      q.includes("solve this equation");
+
+    if (wantsTeaching) {
+      showBoard("Preparing your lesson...");
+      setStatus("Preparing lesson...");
+
+      const answer = await askBackend(originalQuestion, "teaching");
+      showBoard(answer);
+      await speak(answer);
+      return;
+    }
+
+    const wantsVision =
+      q.includes("what can you see") ||
+      q.includes("what is in front of you") ||
+      q.includes("describe what you see") ||
+      q.includes("look at this");
+
+    if (wantsVision) {
+      setStatus("Looking through my camera...");
+
+      const imageData = await captureFrame();
+      const answer = await askBackend(
+        originalQuestion, "vision_qa", imageData
+      );
+
+      await speak(answer);
+      return;
+    }
+
+    setStatus("Thinking...");
+
+    const answer = await askBackend(originalQuestion, "question");
+
+    if (teachingMode) showBoard(answer);
+
+    await speak(answer);
+
+  } catch (error) {
+    console.error("Saras request failed:", error);
+
+    await speak(
+      "Sorry, I could not answer that. Please check the internet " +
+      "connection and the AI backend."
+    );
+  } finally {
+    busy = false;
+  }
+}
+
+/* ============ WAKE WORD RECOGNITION ============ */
+
+function startListening(mode = "wake") {
+  if (listening || speaking || busy || document.hidden) return;
+
+  if (!SpeechRecognition) {
+    setStatus("Speech recognition is unavailable. Try Chrome.");
+    return;
+  }
+
+  clearTimeout(restartTimer);
+
+  const generation = ++recognitionGeneration;
+  const rec = new SpeechRecognition();
+
+  recognition = rec;
+  listenMode = mode;
+
+  rec.lang = "en-IN";
+  rec.continuous = false;
+  rec.interimResults = false;
+  rec.maxAlternatives = 3;
+
+  rec.onstart = () => {
+    if (generation !== recognitionGeneration) return;
+
+    listening = true;
+    setStatus(
+      mode === "wake"
+        ? "Listening for Hey Saras..."
+        : "Listening for your question..."
+    );
+  };
+
+  rec.onresult = async event => {
+    if (generation !== recognitionGeneration) return;
+
+    const alternatives = event.results[0];
+    let transcript = "";
+
+    for (let i = 0; i < alternatives.length; i++) {
+      const candidate = normalize(alternatives[i].transcript);
+      if (candidate) {
+        transcript = candidate;
+        break;
+      }
+    }
+
+    console.log("Speech recognised:", transcript);
+
+    if (!transcript) return;
+
+    if (mode === "wake") {
+      const match = transcript.match(
+        /\b(?:hey|hello)\s+saras\b/
+      );
+
+      if (!match) {
+        scheduleListening("wake", 300);
+        return;
+      }
+
+      const question = transcript
+        .replace(/\b(?:hey|hello)\s+saras\b/g, "")
+        .trim();
+
+      awaitingQuestion = !question;
+
+      if (question) {
+        awaitingQuestion = false;
+        await handleQuestion(question);
+      } else {
+        await speak("Yes, I am always ready.");
+      }
+
+      return;
+    }
+
+    // Question mode: process the next complete sentence.
+    if (mode === "question") {
+      awaitingQuestion = false;
+      await handleQuestion(transcript);
+    }
+  };
+
+  rec.onerror = event => {
+    if (generation !== recognitionGeneration) return;
+
+    listening = false;
+    console.error("Speech recognition error:", event.error);
+
+    if (
+      event.error === "not-allowed" ||
+      event.error === "service-not-allowed"
+    ) {
+      setStatus("Microphone blocked. Allow it in Chrome settings.");
+      return;
+    }
+
+    if (event.error === "audio-capture") {
+      setStatus("No microphone detected.");
+      return;
+    }
+
+    if (event.error === "network") {
+      setStatus("Speech recognition network error.");
+    }
+
+    scheduleListening(mode, 1500);
+  };
+
+  rec.onend = () => {
+    if (generation !== recognitionGeneration) return;
+
+    listening = false;
+
+    if (!speaking && !busy) {
+      scheduleListening(awaitingQuestion ? "question" : "wake", 400);
+    }
+  };
+
+  try {
+    rec.start();
+  } catch (error) {
+    console.error("Could not start recognition:", error);
+    listening = false;
+    scheduleListening(mode, 1500);
+  }
+}
+
+/* ============ STARTUP ============ */
+
+async function startSaras() {
+  setStatus("Starting Saras...");
+
+  // Begin listening for the wake word.
+  startListening("wake");
+
+  // Camera failure should not stop voice questions.
+  try {
+    await startCamera();
+    console.log("Camera ready.");
+  } catch (error) {
+    console.warn("Camera unavailable:", error);
+  }
+
+  await speak("Hello. I am Saras, your AI robot assistant.");
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopListening();
+    clearTimeout(restartTimer);
+  } else if (!speaking && !busy) {
+    scheduleListening(awaitingQuestion ? "question" : "wake", 500);
+  }
+});
+
+window.addEventListener("load", startSaras);
+</script>
+
+</body>
+</html>
